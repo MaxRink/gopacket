@@ -84,7 +84,7 @@ func (gn *Geneve) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error
 		return errors.New("geneve packet too short")
 	}
 
-	gn.Version = data[0] >> 7
+	gn.Version = data[0] >> 6
 	gn.OptionsLength = (data[0] & 0x3f) * 4
 	gn.Options = gn.Options[:0]
 
@@ -96,21 +96,21 @@ func (gn *Geneve) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error
 	copy(buf[1:], data[4:7])
 	gn.VNI = binary.BigEndian.Uint32(buf[:])
 
-	offset, length := uint8(8), int32(gn.OptionsLength)
-	if len(data) < int(length+8) {
+	offset, length := 8, int32(gn.OptionsLength)
+	if len(data) < int(length)+8 {
 		df.SetTruncated()
 		return errors.New("geneve packet too short")
 	}
 
 	for length > 0 {
-		opt, len, err := decodeGeneveOption(data[offset:], gn, df)
+		opt, optLen, err := decodeGeneveOption(data[offset:], gn, df)
 		if err != nil {
 			return err
 		}
 		gn.Options = append(gn.Options, opt)
 
-		length -= int32(len)
-		offset += len
+		length -= int32(optLen)
+		offset += int(optLen)
 	}
 
 	gn.BaseLayer = BaseLayer{data[:offset], data[offset:]}

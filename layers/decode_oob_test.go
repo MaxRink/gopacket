@@ -264,6 +264,48 @@ func TestDecodeSCTPParameterPadding(t *testing.T) {
 	}
 }
 
+// TestDecodeSCTPMalformedHeartbeatParameter checks that a heartbeat chunk
+// whose body does not parse as a parameter list still ends at its chunk
+// length, so the chunks bundled behind it are decoded. Receivers echo the
+// heartbeat information without parsing it and deliver the DATA behind it.
+func TestDecodeSCTPMalformedHeartbeatParameter(t *testing.T) {
+	// DATA chunk, length 20: TSN 1, stream 0, four bytes of user data.
+	dataChunk := []byte{0, 3, 0, 20, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 'd', 'a', 't', 'a'}
+
+	cases := []struct {
+		name   string
+		chunk  []byte
+		params int // parameters that parse before the malformed one
+	}{
+		{"Heartbeat/param-len-zero", []byte{4, 0, 0, 12, 0, 1, 0, 0, 'a', 'b', 'c', 'd'}, 0},
+		{"Heartbeat/param-len-short", []byte{4, 0, 0, 12, 0, 1, 0, 3, 'a', 'b', 'c', 'd'}, 0},
+		{"Heartbeat/param-len-overrun", []byte{4, 0, 0, 12, 0, 1, 0, 9, 'a', 'b', 'c', 'd'}, 0},
+		{"Heartbeat/trailing-bytes", []byte{4, 0, 0, 14, 0, 1, 0, 8, 'a', 'b', 'c', 'd', 0, 0, 0, 0}, 1},
+		{"HeartbeatAck/param-len-zero", []byte{5, 0, 0, 12, 0, 1, 0, 0, 'a', 'b', 'c', 'd'}, 0},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			data := append(append(make([]byte, 12), c.chunk...), dataChunk...)
+			p := gopacket.NewPacket(data, LayerTypeSCTP, gopacket.DecodeOptions{SkipDecodeRecovery: true})
+			if p.ErrorLayer() != nil {
+				t.Fatalf("unexpected decode error: %v", p.ErrorLayer().Error())
+			}
+			if len(p.Layers()) != 3 {
+				t.Fatalf("expected SCTP, chunk and data layers, got %v", p.Layers())
+			}
+			hb, ok := p.Layers()[1].(*SCTPHeartbeat)
+			if !ok || len(hb.Parameters) != c.params {
+				t.Errorf("got %v, want a heartbeat with %d parameters", p.Layers()[1], c.params)
+			}
+			sd, ok := p.Layer(LayerTypeSCTPData).(*SCTPData)
+			if !ok || string(sd.Payload) != "data" {
+				t.Fatalf("bundled data chunk not decoded: %v", p.Layers())
+			}
+		})
+	}
+}
+
 // TestDecodeOOBRegressionBatch3 covers the 2026-09 batch of decoder panics
 // (sFlow sample loop, OSPFv2/v3 LSA headers, MDP TLVs, GTPv2 IE header,
 // Geneve header and option, CDP header). Each input declares more structure
@@ -288,7 +330,7 @@ func TestDecodeOOBRegressionBatch3(t *testing.T) {
 	mdp[28], mdp[29] = MdpTlvDeviceInfo, 0xFF
 
 	gtp2 := make([]byte, 9) // 8-byte header + 1 byte of IE header
-	gtp2[0], gtp2[1] = 0x20, 0x01
+	gtp2[0], gtp2[1] = 0x40, 0x01
 	binary.BigEndian.PutUint16(gtp2[2:4], 4)
 
 	geneveOpt := make([]byte, 11) // 8-byte header, OptLen=4, only 3 option bytes
@@ -305,7 +347,7 @@ func TestDecodeOOBRegressionBatch3(t *testing.T) {
 		{"MDP/tlv-length-overrun", func() gopacket.DecodingLayer { return &MDP{} }, mdp},
 		{"GTPv2/ie-header-truncated", func() gopacket.DecodingLayer { return &GTPv2{} }, gtp2},
 		// Sequence number present, spare byte missing.
-		{"GTPv2/spare-byte-missing", func() gopacket.DecodingLayer { return &GTPv2{} }, []byte{0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+		{"GTPv2/spare-byte-missing", func() gopacket.DecodingLayer { return &GTPv2{} }, []byte{0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
 		{"Geneve/7-byte-header", func() gopacket.DecodingLayer { return &Geneve{} }, make([]byte, 7)},
 		{"Geneve/3-byte-option", func() gopacket.DecodingLayer { return &Geneve{} }, geneveOpt},
 	}
@@ -425,5 +467,52 @@ func TestDiameterNestedGroupedAVP(t *testing.T) {
 	}
 	if depth > maxDiameterGroupedDepth {
 		t.Fatalf("grouped AVP depth %d exceeds cap %d", depth, maxDiameterGroupedDepth)
+	}
+}
+
+// TestDecodeRawIPEmpty decodes an empty raw IP record. The version nibble
+// used to be read without a length check, which panicked.
+func TestDecodeRawIPEmpty(t *testing.T) {
+	for _, data := range [][]byte{nil, {}} {
+		p := gopacket.NewPacket(data, LinkTypeRaw, gopacket.DecodeOptions{SkipDecodeRecovery: true})
+		if p.ErrorLayer() == nil {
+			t.Fatal("empty raw IP record decoded without an error")
+		}
+		if !p.Metadata().Truncated {
+			t.Error("empty raw IP record not flagged truncated")
+		}
+	}
+}
+
+// The EnergyWise sub-TLV length and the address count are 32-bit wire
+// fields. Where int is 32 bits the length went negative and count*8 wrapped
+// to zero, so both passed their bound check and the decoder panicked.
+func TestCDPLengthFieldsOn32Bit(t *testing.T) {
+	energyWise := make([]byte, 4+72+16)
+	binary.BigEndian.PutUint16(energyWise[0:2], uint16(CDPTLVEnergyWise))
+	binary.BigEndian.PutUint16(energyWise[2:4], uint16(len(energyWise)))
+	binary.BigEndian.PutUint16(energyWise[72:74], 16) // sub-TLV bytes
+	binary.BigEndian.PutUint16(energyWise[74:76], 1)  // sub-TLV count
+	binary.BigEndian.PutUint32(energyWise[76:80], uint32(CDPEnergyWiseRole))
+	binary.BigEndian.PutUint32(energyWise[80:84], 0xffffffff)
+
+	addresses := make([]byte, 4+4)
+	binary.BigEndian.PutUint16(addresses[0:2], uint16(CDPTLVAddress))
+	binary.BigEndian.PutUint16(addresses[2:4], uint16(len(addresses)))
+	binary.BigEndian.PutUint32(addresses[4:8], 0x20000000)
+
+	for name, tlv := range map[string][]byte{"energywise-length": energyWise, "address-count": addresses} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("decoder panicked on crafted input: %v", r)
+				}
+			}()
+			data := append([]byte{0x02, 0xb4, 0x00, 0x00}, tlv...)
+			p := gopacket.NewPacket(data, LayerTypeCiscoDiscovery, gopacket.DecodeOptions{SkipDecodeRecovery: true})
+			if p.ErrorLayer() == nil {
+				t.Fatal("crafted TLV decoded without error")
+			}
+		})
 	}
 }

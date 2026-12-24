@@ -5,6 +5,7 @@
 package layers
 
 import (
+	"bytes"
 	"reflect"
 	"testing"
 
@@ -83,8 +84,186 @@ func TestPacketLLDP(t *testing.T) {
 	}
 }
 
+func TestLLDPOptionalEnd(t *testing.T) {
+	tlv := func(typ LLDPTLVType, value ...byte) []byte {
+		header := uint16(typ)<<9 | uint16(len(value))
+		return append([]byte{byte(header >> 8), byte(header)}, value...)
+	}
+	chassis := tlv(LLDPTLVChassisID, byte(LLDPChassisIDSubTypeMACAddr), 0, 0x11, 0x22, 0x33, 0x44, 0x55)
+	port := tlv(LLDPTLVPortID, byte(LLDPPortIDSubtypeIfaceName), 'E', 't', 'h', '1')
+	ttl := tlv(LLDPTLVTTL, 0, 120)
+	shutdown := tlv(LLDPTLVTTL, 0, 0)
+	name := tlv(LLDPTLVSysName, 's', 'w', '1')
+	end := tlv(LLDPTLVEnd)
+
+	tests := []struct {
+		name          string
+		tlvs          [][]byte
+		wantError     bool
+		wantTruncated bool
+		wantTTL       uint16
+		wantSysName   string
+	}{
+		{name: "mandatory TLVs with End", tlvs: [][]byte{chassis, port, ttl, end}, wantTTL: 120},
+		{name: "optional TLV with End", tlvs: [][]byte{chassis, port, ttl, name, end}, wantTTL: 120, wantSysName: "sw1"},
+		{name: "mandatory TLVs without End", tlvs: [][]byte{chassis, port, ttl}, wantTTL: 120},
+		{name: "optional TLV without End", tlvs: [][]byte{chassis, port, ttl, name}, wantTTL: 120, wantSysName: "sw1"},
+		{name: "shutdown with End", tlvs: [][]byte{chassis, port, shutdown, end}},
+		{name: "shutdown without End", tlvs: [][]byte{chassis, port, shutdown}},
+		{name: "data after End", tlvs: [][]byte{chassis, port, ttl, end, shutdown, {0xff}}, wantTTL: 120},
+		{name: "reordered TLVs with End", tlvs: [][]byte{port, chassis, ttl, end}, wantTTL: 120},
+		{name: "duplicate TTL with End", tlvs: [][]byte{chassis, port, ttl, shutdown, end}},
+		{name: "legacy missing TTL with End", tlvs: [][]byte{chassis, port, name, end}, wantSysName: "sw1"},
+		{name: "missing TTL without End", tlvs: [][]byte{chassis, port, name}, wantError: true},
+		{name: "too few TLVs with End", tlvs: [][]byte{chassis, port, end}, wantError: true},
+		{name: "short TTL", tlvs: [][]byte{chassis, port, tlv(LLDPTLVTTL, 0), end}, wantError: true},
+		{name: "truncated TLV header", tlvs: [][]byte{chassis, port, ttl, {0x0a}}, wantError: true, wantTruncated: true},
+		{name: "truncated TLV value", tlvs: [][]byte{chassis, port, ttl, name[:len(name)-1]}, wantError: true, wantTruncated: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := bytes.Join(tt.tlvs, nil)
+			p := gopacket.NewPacket(data, LayerTypeLinkLayerDiscovery, gopacket.Default)
+			if got := p.Metadata().Truncated; got != tt.wantTruncated {
+				t.Errorf("Truncated = %v, want %v", got, tt.wantTruncated)
+			}
+			if tt.wantError {
+				if p.ErrorLayer() == nil {
+					t.Fatal("Malformed LLDPDU decoded without an error")
+				}
+				if p.Layer(LayerTypeLinkLayerDiscovery) != nil {
+					t.Error("Malformed LLDPDU produced an LLDP layer")
+				}
+				return
+			}
+			if p.ErrorLayer() != nil {
+				t.Fatal("Failed to decode LLDPDU:", p.ErrorLayer().Error())
+			}
+			checkLayers(p, []gopacket.LayerType{LayerTypeLinkLayerDiscovery, LayerTypeLinkLayerDiscoveryInfo}, t)
+			lldp := p.Layer(LayerTypeLinkLayerDiscovery).(*LinkLayerDiscovery)
+			if lldp.ChassisID.Subtype != LLDPChassisIDSubTypeMACAddr || !bytes.Equal(lldp.ChassisID.ID, chassis[3:]) {
+				t.Errorf("Unexpected chassis ID: %+v", lldp.ChassisID)
+			}
+			if lldp.PortID.Subtype != LLDPPortIDSubtypeIfaceName || string(lldp.PortID.ID) != "Eth1" {
+				t.Errorf("Unexpected port ID: %+v", lldp.PortID)
+			}
+			if lldp.TTL != tt.wantTTL {
+				t.Errorf("TTL = %d, want %d", lldp.TTL, tt.wantTTL)
+			}
+			info := p.Layer(LayerTypeLinkLayerDiscoveryInfo).(*LinkLayerDiscoveryInfo)
+			if info.SysName != tt.wantSysName {
+				t.Errorf("SysName = %q, want %q", info.SysName, tt.wantSysName)
+			}
+		})
+	}
+}
+
 func BenchmarkDecodePacketLLDP(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		gopacket.NewPacket(testPacketLLDP, LinkTypeEthernet, gopacket.NoCopy)
+	}
+}
+
+// TestLLDPOrgSpecificShortInfo checks that the Decode methods, which run
+// outside of the panic recovery in NewPacket, don't read past the end of an
+// Org Specific TLV that is one byte shorter than the fields they use.
+func TestLLDPOrgSpecificShortInfo(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		tlv     LLDPOrgSpecificTLV
+		decode  func(*LinkLayerDiscoveryInfo) error
+		wantErr bool
+	}{
+		{
+			name:    "8021/VLANName",
+			tlv:     LLDPOrgSpecificTLV{IEEEOUI8021, LLDP8021SubtypeVLANName, []byte{0x00, 0x64}},
+			decode:  func(l *LinkLayerDiscoveryInfo) error { _, err := l.Decode8021(); return err },
+			wantErr: true,
+		},
+		{
+			name:    "8021/ProtocolIdentity",
+			tlv:     LLDPOrgSpecificTLV{IEEEOUI8021, LLDP8021SubtypeProtocolIdentity, []byte{0x03, 0x88, 0x8e}},
+			decode:  func(l *LinkLayerDiscoveryInfo) error { _, err := l.Decode8021(); return err },
+			wantErr: true,
+		},
+		{
+			name:   "8023/MDIPower",
+			tlv:    LLDPOrgSpecificTLV{IEEEOUI8023, LLDP8023SubtypeMDIPower, []byte{0x07, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00}},
+			decode: func(l *LinkLayerDiscoveryInfo) error { _, err := l.Decode8023(); return err },
+		},
+		{
+			name:    "Media/LocationAddress",
+			tlv:     LLDPOrgSpecificTLV{IEEEOUIMedia, uint8(LLDPMediaTypeLocation), []byte{byte(LLDPLocationFormatAddress), 0x03, 0x02, 'U'}},
+			decode:  func(l *LinkLayerDiscoveryInfo) error { _, err := l.DecodeMedia(); return err },
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.decode(&LinkLayerDiscoveryInfo{OrgTLVs: []LLDPOrgSpecificTLV{tc.tlv}})
+			if (err != nil) != tc.wantErr {
+				t.Errorf("got error %v, want error: %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// lldpMgmtAddress returns an LLDPDU whose Management Address TLV holds value.
+func lldpMgmtAddress(value []byte) []byte {
+	data := []byte{
+		0x02, 0x07, 0x04, 0x00, 0x01, 0x30, 0xf9, 0xad, 0xa0, // Chassis ID
+		0x04, 0x04, 0x05, 0x31, 0x2f, 0x31, // Port ID
+		0x06, 0x02, 0x00, 0x78, // TTL
+		byte(LLDPTLVMgmtAddress)<<1 | byte(len(value)>>8), byte(len(value)),
+	}
+	data = append(data, value...)
+	return append(data, 0x00, 0x00) // End
+}
+
+// TestLLDPMgmtAddressLengths: the address and OID string lengths of the
+// Management Address TLV were added in uint8, so sums of 256 or more wrapped
+// past the length check, and a zero address length sliced [2:1].
+func TestLLDPMgmtAddressLengths(t *testing.T) {
+	for _, test := range []struct {
+		mlen, olen byte
+		wantErr    bool
+	}{
+		{5, 0, false},
+		{0, 0, true}, // the address string length counts the subtype byte
+		{248, 0, true},
+		{249, 0, true}, // mlen+7 does not fit in a byte
+		{255, 0, true},
+		{5, 243, true},
+		{5, 244, true}, // mlen+7+olen does not fit in a byte
+		{5, 255, true},
+	} {
+		value := []byte{test.mlen, 0x01, 0x0a, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x07, test.olen}
+		p := gopacket.NewPacket(lldpMgmtAddress(value), LayerTypeLinkLayerDiscovery, gopacket.DecodeOptions{SkipDecodeRecovery: true})
+		if gotErr := p.ErrorLayer() != nil; gotErr != test.wantErr {
+			t.Errorf("lengths %d, %d: got error %v, want error %v", test.mlen, test.olen, p.ErrorLayer(), test.wantErr)
+		}
+	}
+
+	// The offsets behind a long address do not fit in a byte either.
+	value := make([]byte, 511)
+	value[0] = 254
+	value[1] = byte(IANAAddressFamilyDNS)
+	copy(value[255:], []byte{0x02, 0x00, 0x00, 0x00, 0x07, 250})
+	for i := 261; i < len(value); i++ {
+		value[i] = 'o'
+	}
+	p := gopacket.NewPacket(lldpMgmtAddress(value), LayerTypeLinkLayerDiscovery, gopacket.DecodeOptions{SkipDecodeRecovery: true})
+	if p.ErrorLayer() != nil {
+		t.Fatal("Failed to decode packet:", p.ErrorLayer().Error())
+	}
+	got := p.Layer(LayerTypeLinkLayerDiscoveryInfo).(*LinkLayerDiscoveryInfo).MgmtAddress
+	want := LLDPMgmtAddress{
+		Subtype:          IANAAddressFamilyDNS,
+		Address:          value[2:255],
+		InterfaceSubtype: LLDPInterfaceSubtypeifIndex,
+		InterfaceNumber:  7,
+		OID:              string(value[261:]),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("LLDP management address processing failed:\ngot  :\n%#v\n\nwant :\n%#v\n\n", got, want)
 	}
 }
